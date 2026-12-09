@@ -1,0 +1,7 @@
+/outpost-publish
+/outpost-publish-linux-*
+.env
+sites.yaml
+out/
+keys/
+*.log

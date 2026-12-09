@@ -1,0 +1,43 @@
+# outpost-publish configuration
+# Copy to sites.yaml and customize for your static site outposts.
+
+out_dir: /out
+keys_dir: /keys
+# Optional: pin host keys rather than trusting on first use
+# known_hosts: /config/known_hosts
+
+default_host: aerostat02.lmorchard.com
+default_user: webdeploy
+default_max_delete: 500
+default_min_files: 1
+default_require_index: true
+default_excludes:
+  - .git
+  - .DS_Store
+
+sites:
+  links.lmorchard.com:
+    key: links-deploy
+    min_files: 100
+
+  tools.lmorchard.com:
+    key: tools-deploy
+    min_files: 2
+
+  wishlist.lmorchard.com:
+    key: wishlist-deploy
+    min_files: 10
+
+  # Non-Linkding outposts can share the same publisher contract:
+  # lmorchard.com:
+  #   key: lmorchard-com-deploy
+  #   min_files: 10
+  # mixtapes.lmorchard.com:
+  #   key: mixtapes-deploy
+  #   min_files: 5
+  # old-toots.lmorchard.com:
+  #   key: old-toots-deploy
+  #   min_files: 50
+  # misc.lmorchard.com:
+  #   key: misc-deploy
+  #   require_index: false
