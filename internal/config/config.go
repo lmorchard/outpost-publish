@@ -35,6 +35,8 @@ type Config struct {
 	DefaultExcludes     []string              `yaml:"default_excludes"`
 	StrictHostKeyCheck  string                `yaml:"strict_host_key_checking"`
 	StrictKeyPerms      *bool                 `yaml:"strict_key_perms"`
+	LockFile            string                `yaml:"lock_file"`
+	LockWait            string                `yaml:"lock_wait"`
 	Sites               map[string]SiteConfig `yaml:"sites"`
 }
 

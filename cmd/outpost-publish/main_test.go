@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/lmorchard/outpost-publish/internal/publish"
 )
@@ -105,5 +107,68 @@ func TestCLICommands(t *testing.T) {
 	}
 	if len(runner.ran) != 1 || !strings.Contains(runner.ran[0], "-rltzn") {
 		t.Fatalf("expected 1 dry-run rsync invocation, got %+v", runner.ran)
+	}
+}
+
+func TestConfigLockFileAndWait(t *testing.T) {
+	cfgPath, runner := setupFixture(t)
+	lockPath := filepath.Join(filepath.Dir(cfgPath), "publish.lock")
+
+	// Append lock_file to sites.yaml
+	orig, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := "lock_file: " + lockPath + "\n" + string(orig)
+	if err := os.WriteFile(cfgPath, []byte(updated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold the lock from another open file description
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+
+	// With --lock-wait 0, publish fails immediately
+	var out1, err1 bytes.Buffer
+	app1 := &application{
+		stdout:    &out1,
+		stderr:    &err1,
+		lookupEnv: os.LookupEnv,
+		envPath:   filepath.Join(filepath.Dir(cfgPath), ".env"),
+		runner:    runner,
+	}
+	code := app1.run(context.Background(), []string{"publish", "--config", cfgPath, "--dry-run", "--lock-wait", "0", "tools.lmorchard.com"})
+	if code == 0 {
+		_ = f.Close()
+		t.Fatalf("expected non-zero exit when lock held and lock-wait=0")
+	}
+
+	// Release lock asynchronously and confirm --lock-wait 1s waits and succeeds
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}()
+
+	var out2, err2 bytes.Buffer
+	app2 := &application{
+		stdout:    &out2,
+		stderr:    &err2,
+		lookupEnv: os.LookupEnv,
+		envPath:   filepath.Join(filepath.Dir(cfgPath), ".env"),
+		runner:    runner,
+	}
+	code = app2.run(context.Background(), []string{"publish", "--config", cfgPath, "--dry-run", "--lock-wait", "1s", "tools.lmorchard.com"})
+	if code != 0 {
+		t.Fatalf("expected publish to succeed after lock released, got %d: %s", code, err2.String())
+	}
+	if len(runner.ran) != 1 {
+		t.Fatalf("expected 1 rsync invocation after waiting for lock, got %d", len(runner.ran))
 	}
 }

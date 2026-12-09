@@ -40,6 +40,7 @@ CLI flags take precedence over environment variables (and `.env` fallback):
 - `OUTPOST_PUBLISH_HOST`
 - `OUTPOST_PUBLISH_USER` (default: `webdeploy`)
 - `OUTPOST_PUBLISH_LOCK`
+- `OUTPOST_PUBLISH_LOCK_WAIT` (default: `5m`; `0` fails immediately)
 
 ## Container Usage
 

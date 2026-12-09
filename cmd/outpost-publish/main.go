@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/lmorchard/outpost-publish/internal/config"
 	"github.com/lmorchard/outpost-publish/internal/publish"
@@ -88,6 +89,7 @@ Environment overrides (applied over config file defaults when flags are omitted)
   OUTPOST_PUBLISH_HOST           Default target SSH host
   OUTPOST_PUBLISH_USER           Default target SSH user
   OUTPOST_PUBLISH_LOCK           Optional lockfile path for serializing runs
+  OUTPOST_PUBLISH_LOCK_WAIT      Max wait for lockfile (default: 5m; 0 = fail immediately)
 `)
 }
 
@@ -117,12 +119,12 @@ func (a *application) bindCommonFlags(fs *flag.FlagSet, envFile map[string]strin
 	fs.BoolVar(&cf.jsonOut, "json", false, "emit machine-readable JSON summary")
 }
 
-func (a *application) loadAndResolve(cf commonFlags) ([]config.ResolvedSite, error) {
+func (a *application) loadConfigAndResolve(cf commonFlags) (*config.Config, []config.ResolvedSite, error) {
 	cfg, err := config.Load(cf.configPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return cfg.Resolve(config.Overrides{
+	sites, err := cfg.Resolve(config.Overrides{
 		OutDir:             cf.outDir,
 		KeysDir:            cf.keysDir,
 		KnownHosts:         cf.knownHosts,
@@ -130,6 +132,15 @@ func (a *application) loadAndResolve(cf commonFlags) ([]config.ResolvedSite, err
 		DefaultUser:        cf.user,
 		AllowLooseKeyPerms: cf.allowLooseKeyPerms,
 	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return cfg, sites, nil
+}
+
+func (a *application) loadAndResolve(cf commonFlags) ([]config.ResolvedSite, error) {
+	_, sites, err := a.loadConfigAndResolve(cf)
+	return sites, err
 }
 
 func (a *application) runList(args []string) int {
@@ -234,6 +245,7 @@ func (a *application) runPublish(ctx context.Context, args []string) int {
 	var cf commonFlags
 	var all, dryRun, verbose, failFast bool
 	lockPath := config.LookupEnv(a.lookupEnv, envFile, "OUTPOST_PUBLISH_LOCK")
+	lockWaitStr := config.LookupEnv(a.lookupEnv, envFile, "OUTPOST_PUBLISH_LOCK_WAIT")
 
 	a.bindCommonFlags(fs, envFile, &cf)
 	fs.BoolVar(&all, "all", false, "publish all enabled sites")
@@ -241,6 +253,7 @@ func (a *application) runPublish(ctx context.Context, args []string) int {
 	fs.BoolVar(&verbose, "verbose", false, "pass -v to rsync and stream rsync output")
 	fs.BoolVar(&failFast, "fail-fast", false, "stop immediately on first site failure")
 	fs.StringVar(&lockPath, "lock", lockPath, "optional lockfile path to prevent overlapping runs")
+	fs.StringVar(&lockWaitStr, "lock-wait", lockWaitStr, "max duration to wait for lockfile (default: 5m; 0 = fail immediately)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -249,16 +262,7 @@ func (a *application) runPublish(ctx context.Context, args []string) int {
 		return 1
 	}
 
-	if lockPath != "" {
-		release, err := acquireLock(lockPath)
-		if err != nil {
-			fmt.Fprintf(a.stderr, "error: %v\n", err)
-			return 1
-		}
-		defer release()
-	}
-
-	sites, err := a.loadAndResolve(cf)
+	cfg, sites, err := a.loadConfigAndResolve(cf)
 	if err != nil {
 		fmt.Fprintf(a.stderr, "error: %v\n", err)
 		return 1
@@ -268,6 +272,23 @@ func (a *application) runPublish(ctx context.Context, args []string) int {
 	if err != nil {
 		fmt.Fprintf(a.stderr, "error: %v\n", err)
 		return 1
+	}
+
+	lockPath = firstNonEmpty(lockPath, cfg.LockFile)
+	lockWaitStr = firstNonEmpty(lockWaitStr, cfg.LockWait, "5m")
+	lockWait, err := parseDurationOrZero(lockWaitStr)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "error: invalid lock-wait %q: %v\n", lockWaitStr, err)
+		return 1
+	}
+
+	if lockPath != "" {
+		release, err := acquireLock(ctx, lockPath, lockWait)
+		if err != nil {
+			fmt.Fprintf(a.stderr, "error: %v\n", err)
+			return 1
+		}
+		defer release()
 	}
 
 	reports := make([]publish.SiteReport, 0, len(targets))
@@ -359,7 +380,22 @@ func selectSites(allSites []config.ResolvedSite, requested []string, all bool) (
 	return selected, nil
 }
 
-func acquireLock(path string) (func(), error) {
+func parseDurationOrZero(raw string) (time.Duration, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" || v == "0" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, err
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("duration must be >= 0")
+	}
+	return d, nil
+}
+
+func acquireLock(ctx context.Context, path string, wait time.Duration) (func(), error) {
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, fmt.Errorf("create lock dir: %w", err)
@@ -369,14 +405,31 @@ func acquireLock(path string) (func(), error) {
 	if err != nil {
 		return nil, fmt.Errorf("open lock file %s: %w", path, err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("another publish run is active (lock %s): %w", path, err)
+
+	deadline := time.Now().Add(wait)
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() {
+				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+				_ = f.Close()
+			}, nil
+		}
+		if wait <= 0 || !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			_ = f.Close()
+			return nil, fmt.Errorf("another publish run is active (lock %s): %w", path, err)
+		}
+		if time.Now().After(deadline) {
+			_ = f.Close()
+			return nil, fmt.Errorf("timed out after %s waiting for lock %s", wait, path)
+		}
+		select {
+		case <-ctx.Done():
+			_ = f.Close()
+			return nil, fmt.Errorf("cancelled waiting for lock %s: %w", path, ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
-	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
-	}, nil
 }
 
 func firstNonEmpty(vals ...string) string {

@@ -6,6 +6,10 @@ keys_dir: /keys
 # Optional: pin host keys rather than trusting on first use
 # known_hosts: /config/known_hosts
 
+# Optional: serialize concurrent runs (e.g., per-site cron triggers)
+# lock_file: /tmp/outpost-publish.lock
+# lock_wait: 5m
+
 default_host: aerostat02.lmorchard.com
 default_user: webdeploy
 default_max_delete: 500
